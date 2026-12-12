@@ -59,6 +59,12 @@ enb.task <- mlr3::TaskRegr$new(
 
 
 
+
+
+
+
+
+
 kknn_tuned <- mlr3tuning::auto_tuner(
   tuner = mlr3tuning::tnr("grid_search", resolution = 30),
   id = "kknn_tuned",
@@ -76,32 +82,62 @@ kknn_tuned <- mlr3tuning::auto_tuner(
 
 source("./LearnerRegrQuantregForest/R/Learner.R")
 
+# Grilles espacees : plages larges sans multiplier les ajustements.
+grille_ntree <- c(10L, 25L, 50L, 75L, 100L, 150L, 250L, 400L,
+                 600L, 800L, 1000L, 1500L)
+grille_nodesize <- c(1L, 3L, 4L, 5L, 15L, 20L,
+                    30L, 40L, 60L)
+
 regr_tuned_ntree <- mlr3tuning::auto_tuner(
-  tuner = mlr3tuning::tnr("grid_search", resolution = 30),
+  tuner = mlr3tuning::tnr("grid_search"),
   id = "regr_tuned_ntree",
 
   learner = LearnerRegrQuantregForest$new()$configure(
-    ntree = paradox::to_tune(100, 1000)
+    ntree = paradox::to_tune(grille_ntree),
+    nodesize = 5L
   ),
 
   resampling = mlr3::rsmp("cv", folds = 5),
   measure = mlr3::msr("regr.mse"),
-  term_evals = 30
+  term_evals = length(grille_ntree)
 )
 
 regr_tuned_nsize <- mlr3tuning::auto_tuner(
-  tuner = mlr3tuning::tnr("grid_search", resolution = 30),
+  tuner = mlr3tuning::tnr("grid_search"),
   id = "regr_tuned_nsize",
 
   learner = LearnerRegrQuantregForest$new()$configure(
     ntree = 500L,
-    nodesize = paradox::to_tune(1, 30)
+    nodesize = paradox::to_tune(grille_nodesize)
   ),
 
   resampling = mlr3::rsmp("cv", folds = 5),
   measure = mlr3::msr("regr.mse"),
-  term_evals = 30
+  term_evals = length(grille_nodesize)
 )
+
+# Executer cette definition avant de construire ma_grille.
+# Toutes les valeurs valides : 1:5 pour Airfoil, 1:8 pour Concrete/ENB.
+grille_nodesize_mtry <- c(1L, 3L, 5L, 10L, 50L, 100L, 200L, 500L, 1000L)
+
+creer_tuner_mtry <- function(task) {
+  p <- min(8L, length(task$feature_names))
+  foret_mtry <- LearnerRegrQuantregForest$new()$configure(
+    mtry = paradox::to_tune(1L, as.integer(p)),
+    ntree = 500L,
+    nodesize = paradox::to_tune(grille_nodesize_mtry)
+  )
+  foret_mtry$predict_sets <- c("train", "test")
+
+  mlr3tuning::auto_tuner(
+    tuner = mlr3tuning::tnr("grid_search", resolution = p),
+    id = "regr_tuned_mtry_nodesize",
+    learner = foret_mtry,
+    resampling = mlr3::rsmp("cv", folds = 5),
+    measure = mlr3::msr("regr.mse"),
+    term_evals = p * length(grille_nodesize_mtry)
+  )
+}
 
 
 foret <- regr_tuned_nsize$learner
@@ -120,14 +156,19 @@ learner_liste = list(
         )
 
 
-kfoldcv <- mlr3::rsmp("cv")
-kfoldcv <- mlr3::ResamplingCV$new() 
-kfoldcv$param_set$values$folds <- 5
+kfoldcv <- mlr3::rsmp("cv", folds = 5)
 
 task_liste <- list(airfoil.task, concrete.task, enb.task)
 set.seed(42)
-ma_grille <- mlr3::benchmark_grid(
- task_liste, learner_liste, kfoldcv) 
+# Un tuner mtry par tache, avec les memes plis externes que les autres
+# algorithmes de cette tache. Reexecuter ce bloc apres tout changement de grille.
+ma_grille <- data.table::rbindlist(lapply(task_liste, function(task) {
+  mlr3::benchmark_grid(
+    tasks = list(task),
+    learners = c(learner_liste, list(creer_tuner_mtry(task))),
+    resamplings = kfoldcv$clone(deep = TRUE)
+  )
+}))
 
 system.time(({
     future::plan("multisession")
@@ -183,6 +224,7 @@ library(ggplot2)
 
 archives <- mlr3tuning::extract_inner_tuning_archives(bench_result)
 archives <- archives[learner_id == "regr_tuned_nsize"]
+archives[, nodesize := as.integer(as.character(nodesize))]
 
 mesure_train <- mlr3::msr("regr.mse")
 mesure_train$predict_sets <- "train"
@@ -206,10 +248,15 @@ courbes <- melt(
 )
 
 ggplot(courbes, aes(nodesize, MSE, color = Courbe)) +
+  geom_vline(
+    data = courbes[Courbe == "Validation", .SD[which.min(MSE)], by = task_id],
+    aes(xintercept = nodesize), color = "black", linewidth = 0.6
+  ) +
   geom_line(linewidth = 1) +
   geom_point() +
   facet_wrap(~ task_id, scales = "free_y") +
-  labs(x = "Taille des nœuds", y = "MSE moyenne", color = NULL) +
+  labs(x = "Taille des nœuds", y = "MSE moyenne", color = NULL,
+       caption = "Trait noir : minimum de la MSE moyenne de validation.") +
   theme_minimal()
 
 
@@ -224,6 +271,7 @@ ggplot(courbes, aes(nodesize, MSE, color = Courbe)) +
 
 archives <- mlr3tuning::extract_inner_tuning_archives(bench_result)
 archives <- archives[learner_id == "regr_tuned_ntree"]
+archives[, ntree := as.integer(as.character(ntree))]
 
 mesure_train <- mlr3::msr("regr.mse")
 mesure_train$predict_sets <- "train"
@@ -247,10 +295,15 @@ courbes <- melt(
 )
 
 ggplot(courbes, aes(ntree, MSE, color = Courbe)) +
+  geom_vline(
+    data = courbes[Courbe == "Validation", .SD[which.min(MSE)], by = task_id],
+    aes(xintercept = ntree), color = "black", linewidth = 0.6
+  ) +
   geom_line(linewidth = 1) +
   geom_point() +
   facet_wrap(~ task_id, scales = "free_y") +
-  labs(x = "Nombre d'arbres", y = "MSE moyenne", color = NULL) +
+  labs(x = "Nombre d'arbres", y = "MSE moyenne", color = NULL,
+       caption = "Trait noir : minimum de la MSE moyenne de validation.") +
   theme_minimal()
 
 
@@ -261,73 +314,74 @@ ggplot(courbes, aes(ntree, MSE, color = Courbe)) +
 
 
 
-archives_nodesize <- mlr3tuning::extract_inner_tuning_archives(bench_result)
-archives_nodesize <- archives_nodesize[learner_id == "regr_tuned_nsize"]
+# Le graphique nodesize simple est deja trace plus haut : moyenne par dataset
+# et par nodesize, sur les scores des validations internes des plis externes.
+# Voici les parametres effectivement choisis separement pour chaque pli externe.
 choix_nodesize <- mlr3tuning::extract_inner_tuning_results(bench_result)
-choix_nodesize <- choix_nodesize[
-  learner_id == "regr_tuned_nsize",
-  .(task_id, iteration, nodesize)
+choix_nodesize <- choix_nodesize[learner_id == "regr_tuned_nsize",
+  .(task_id, iteration, nodesize, regr.mse)
 ]
+print(choix_nodesize[order(task_id, iteration)])
 
-if (nrow(archives_nodesize) == 0L || nrow(choix_nodesize) == 0L) {
-  stop("Aucun resultat pour regr_tuned_nsize dans bench_result.")
+# Courbes mtry pour chaque nodesize : executer ligne par ligne apres le benchmark.
+# Ne pas moyenner les differents nodesize : chaque panneau garde sa valeur fixe.
+archives <- mlr3tuning::extract_inner_tuning_archives(bench_result)
+archives <- archives[learner_id == "regr_tuned_mtry_nodesize"]
+if (nrow(archives) == 0L) {
+  stop("Reexecuter creer_tuner_mtry, ma_grille puis le benchmark avec la grille combinee.")
 }
+archives[, mtry := as.integer(as.character(mtry))]
+archives[, nodesize := as.integer(as.character(nodesize))]
 
-mesure_subtrain <- mlr3::msr("regr.mse")
-mesure_subtrain$predict_sets <- "train"
-archives_nodesize[, mse_subtrain := vapply(
+mesure_train <- mlr3::msr("regr.mse")
+mesure_train$predict_sets <- "train"
+
+archives[, mse_train := vapply(
   resample_result,
-  function(rr) unname(rr$aggregate(mesure_subtrain)),
+  function(rr) unname(rr$aggregate(mesure_train)),
   numeric(1)
 )]
 
-courbes_nodesize_plis <- data.table::melt(
-  archives_nodesize[, .(task_id, iteration, nodesize,
-    Subtrain = mse_subtrain, Validation = regr.mse)],
-  id.vars = c("task_id", "iteration", "nodesize"),
-  variable.name = "Ensemble",
+courbes <- archives[, .(
+  Entrainement = mean(mse_train),
+  Validation = mean(regr.mse)
+), by = .(task_id, mtry, nodesize)]
+
+courbes <- melt(
+  courbes,
+  id.vars = c("task_id", "mtry", "nodesize"),
+  variable.name = "Courbe",
   value.name = "MSE"
 )
 
-graph_nodesize_plis <- ggplot(
-  courbes_nodesize_plis,
-  aes(x = nodesize, y = MSE, color = Ensemble)
-) +
+
+
+nodesize_gardes <- tail(sort(unique(courbes$nodesize)), 5)
+
+courbes <- courbes[nodesize %in% c(500,1000)]
+
+ggplot(courbes, aes(mtry, MSE, color = Courbe)) +
   geom_vline(
-    data = choix_nodesize,
-    aes(xintercept = nodesize, linetype = "Choisi par AutoTuner"),
-    color = "black", linewidth = 0.6
+    data = courbes[Courbe == "Validation", .SD[which.min(MSE)],
+                   by = .(task_id, nodesize)],
+    aes(xintercept = mtry), color = "black", linewidth = 0.6
   ) +
-  geom_vline(
-    aes(xintercept = 5, linetype = "Defaut : 5"),
-    color = "grey40", linewidth = 0.6
-  ) +
-  geom_line(linewidth = 0.7) +
-  geom_point(size = 1.5) +
-  facet_grid(
-    task_id ~ iteration,
-    scales = "free_y",
-    labeller = labeller(iteration = function(x) paste("Pli", x))
-  ) +
-  scale_color_manual(values = c(Subtrain = "#F8766D", Validation = "#00BFC4")) +
-  scale_linetype_manual(values = c("Choisi par AutoTuner" = "solid", "Defaut : 5" = "dashed")) +
-  labs(
-    title = "Effet de nodesize par pli externe",
-    x = "nodesize (taille minimale des feuilles)",
-    y = "MSE moyenne sur les plis internes",
-    color = NULL, linetype = NULL,
-    caption = "Si la valeur choisie est 5, les deux lignes verticales se superposent."
-  ) +
-  theme_minimal() +
-  theme(legend.position = "bottom")
+  geom_line(linewidth = 1) +
+  geom_point() +
+  facet_grid(task_id ~ nodesize, scales = "free_y", labeller = label_both) +
+  scale_x_continuous(breaks = 1:8) +
+  labs(x = "Nombre de variables candidates (mtry)", y = "MSE moyenne", color = NULL,
+       caption = "Trait noir : meilleur mtry sur la validation moyenne, pour ce nodesize.") +
+  theme_minimal()
 
-print(graph_nodesize_plis)
+# Minimum de la courbe moyenne pour chaque dataset et chaque nodesize.
+courbes[Courbe == "Validation",
+  .SD[which.min(MSE)],
+  by = .(task_id, nodesize)
+]
 
-graph_nodesize_zoom <- graph_nodesize_plis +
-  coord_cartesian(xlim = c(1, 10)) +
-  scale_x_continuous(breaks = 1:10) +
-  labs(title = "Effet de nodesize par pli externe : zoom de 1 a 10")
-
-print(graph_nodesize_zoom)
-
-print(choix_nodesize[order(task_id, iteration)])
+# Couples effectivement choisis par AutoTuner, separement dans chaque pli externe.
+meilleurs_mtry <- mlr3tuning::extract_inner_tuning_results(bench_result)
+meilleurs_mtry[learner_id == "regr_tuned_mtry_nodesize",
+  .(task_id, iteration, mtry, nodesize, regr.mse)
+]
